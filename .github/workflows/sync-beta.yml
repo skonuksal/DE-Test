@@ -1,0 +1,103 @@
+name: Sync ExileDeck Beta
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-beta
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: skonuksal/ExileDeck
+      TARGET_REPO: ${{ github.repository }}
+    steps:
+      - name: Mirror newest ExileDeck pre-release as Latest
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, zipfile
+
+          upstream = os.environ['UPSTREAM_REPO']
+          target = os.environ['TARGET_REPO']
+
+          def run(*args):
+              return subprocess.check_output(args, text=True)
+
+          def api(path):
+              return json.loads(run('gh', 'api', path))
+
+          releases = api(f'repos/{upstream}/releases?per_page=30')
+          prereleases = []
+          for r in releases:
+              if r.get('draft') or not r.get('prerelease'):
+                  continue
+              zips = [a for a in r.get('assets', [])
+                      if a.get('name', '').endswith('.zip') and a.get('state') == 'uploaded']
+              if not zips:
+                  continue
+              prereleases.append((r.get('published_at') or r.get('created_at') or '', r, zips[0]))
+
+          if not prereleases:
+              print(f'No published pre-releases with a ZIP asset found in {upstream}.')
+              raise SystemExit(0)
+
+          prereleases.sort(key=lambda item: item[0], reverse=True)
+          _, latest, asset = prereleases[0]
+          tag = latest['tag_name']
+          zipname = asset['name']
+          url = asset['browser_download_url']
+          upstream_url = latest['html_url']
+          upstream_body = (latest.get('body') or '').strip()
+
+          existing_releases = api(f'repos/{target}/releases?per_page=50')
+          existing = next((r for r in existing_releases if r.get('tag_name') == tag), None)
+          if existing and not existing.get('draft'):
+              print(f'Release {tag} is already mirrored in {target}; nothing to do.')
+              raise SystemExit(0)
+
+          print(f'Downloading {zipname} from {url}...')
+          subprocess.check_call(['curl', '-fsSL', '-o', zipname, url])
+          subprocess.check_call(['unzip', '-t', zipname])
+
+          with zipfile.ZipFile(zipname) as z:
+              manifests = [n for n in z.namelist() if n.endswith('/plugin.json') and n.count('/') == 1]
+              assert len(manifests) == 1, f'Expected 1 top-level plugin.json, found {manifests}'
+
+          notes = (
+              f'Mirrored beta build from [{upstream} {tag}]({upstream_url}).\n\n'
+              f'{upstream_body}\n\n'
+              f'⚠️ Installing this beta replaces the stable `ExileDeck` install on your Steam Deck.'
+          ).strip()
+
+          if existing is None:
+              subprocess.check_call([
+                  'gh', 'release', 'create', tag, zipname,
+                  '--repo', target,
+                  '--latest',
+                  '--prerelease=false',
+                  '--title', f'ExileDeck {tag}',
+                  '--notes', notes,
+              ])
+          else:
+              subprocess.check_call([
+                  'gh', 'release', 'upload', tag, zipname,
+                  '--repo', target, '--clobber',
+              ])
+              subprocess.check_call([
+                  'gh', 'release', 'edit', tag,
+                  '--repo', target,
+                  '--draft=false', '--prerelease=false', '--latest',
+                  '--title', f'ExileDeck {tag}',
+                  '--notes', notes,
+              ])
+
+          print(f'Published {tag} ({zipname}) as Latest in {target}.')
+          PY
